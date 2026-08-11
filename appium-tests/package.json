@@ -1,0 +1,36 @@
+{
+  "name": "pdd-ai-triage-appium-tests",
+  "version": "1.0.0",
+  "description": "Appium Mobile E2E Automation Testing Suite for PDD AI Triage Mobile App Frontend (Android & iOS)",
+  "main": "tests/appium-app-tests.js",
+  "scripts": {
+    "test": "mocha tests/appium-app-tests.js --timeout 120000",
+    "test:android": "PLATFORM=android mocha tests/appium-app-tests.js --timeout 120000",
+    "test:ios": "PLATFORM=ios mocha tests/appium-app-tests.js --timeout 120000",
+    "generate-report": "node generate-report.js"
+  },
+  "keywords": [
+    "appium",
+    "webdriverio",
+    "mobile",
+    "e2e",
+    "testing",
+    "flutter",
+    "android",
+    "ios",
+    "qa"
+  ],
+  "author": "QA Mobile Automation Engineering Team",
+  "license": "ISC",
+  "dependencies": {
+    "appium": "^2.5.1",
+    "exceljs": "^4.4.0",
+    "webdriverio": "^8.32.0"
+  },
+  "devDependencies": {
+    "@wdio/cli": "^8.32.0",
+    "@wdio/mocha-framework": "^8.32.0",
+    "chai": "^4.3.10",
+    "mocha": "^10.3.0"
+  }
+}

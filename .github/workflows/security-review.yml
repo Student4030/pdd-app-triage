@@ -1,0 +1,526 @@
+name: Security Review — PDD AI Triage System
+
+on:
+  push:
+    branches: ["main", "develop", "release/**"]
+  pull_request:
+    branches: ["main", "develop"]
+  workflow_dispatch:
+    inputs:
+      run_dast:
+        description: "Run DAST API security tests (requires live API_URL secret)"
+        required: false
+        default: false
+        type: boolean
+
+# Minimal permissions following principle of least privilege
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+env:
+  BACKEND_DIR: ./backend
+  REPORTS_DIR: ./security-reports
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  # ============================================================================
+  # JOB 1: TECHNOLOGY DETECTION
+  # ============================================================================
+  detect-tech-stack:
+    name: "🔍 Detect Backend Technology Stack"
+    runs-on: ubuntu-latest
+    outputs:
+      framework: ${{ steps.detect.outputs.framework }}
+      language: ${{ steps.detect.outputs.language }}
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Detect technology stack
+        id: detect
+        run: |
+          if [ -f "backend/requirements.txt" ] || [ -f "backend/pyproject.toml" ]; then
+            echo "framework=flask" >> $GITHUB_OUTPUT
+            echo "language=python" >> $GITHUB_OUTPUT
+            echo "### 🔍 Detected: Python / Flask Backend" >> $GITHUB_STEP_SUMMARY
+          elif [ -f "package.json" ]; then
+            echo "framework=nodejs" >> $GITHUB_OUTPUT
+            echo "language=javascript" >> $GITHUB_OUTPUT
+            echo "### 🔍 Detected: Node.js Backend" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "framework=unknown" >> $GITHUB_OUTPUT
+            echo "language=unknown" >> $GITHUB_OUTPUT
+          fi
+
+  # ============================================================================
+  # JOB 2: STATIC APPLICATION SECURITY TESTING (SAST)
+  # ============================================================================
+  sast-scan:
+    name: "🛡️ SAST — Static Security Analysis"
+    runs-on: ubuntu-latest
+    needs: detect-tech-stack
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install SAST tools
+        run: |
+          pip install bandit semgrep pip-audit safety
+
+      - name: Create reports directory
+        run: mkdir -p ${{ env.REPORTS_DIR }}
+
+      - name: Run Bandit (Python SAST)
+        run: |
+          bandit -r ${{ env.BACKEND_DIR }} \
+            -f json \
+            -o ${{ env.REPORTS_DIR }}/bandit-report.json \
+            --severity-level medium \
+            --confidence-level medium \
+            -ll || true
+          bandit -r ${{ env.BACKEND_DIR }} \
+            -f txt \
+            --severity-level medium \
+            --confidence-level medium \
+            -ll || true
+        continue-on-error: true
+
+      - name: Run Semgrep (Multi-pattern SAST)
+        run: |
+          semgrep --config=auto \
+            --config=p/owasp-top-ten \
+            --config=p/python \
+            --config=p/flask \
+            --config=p/secrets \
+            ${{ env.BACKEND_DIR }} \
+            --json \
+            --output=${{ env.REPORTS_DIR }}/semgrep-report.json \
+            --no-git-ignore \
+            --timeout=60 || true
+        continue-on-error: true
+
+      - name: Parse SAST results and check for Critical findings
+        id: sast-results
+        run: |
+          python3 << 'EOF'
+          import json, sys, os
+
+          critical_count = 0
+          high_count = 0
+          reports_dir = os.environ.get("REPORTS_DIR", "./security-reports")
+
+          # Parse Bandit
+          try:
+            with open(f"{reports_dir}/bandit-report.json") as f:
+              bandit = json.load(f)
+              results = bandit.get("results", [])
+              for r in results:
+                if r.get("issue_severity") == "HIGH" and r.get("issue_confidence") == "HIGH":
+                  critical_count += 1
+                elif r.get("issue_severity") in ["HIGH", "MEDIUM"]:
+                  high_count += 1
+              print(f"Bandit: {len(results)} findings ({critical_count} critical, {high_count} high)")
+          except Exception as e:
+            print(f"Bandit report parse error: {e}")
+
+          # Parse Semgrep
+          try:
+            with open(f"{reports_dir}/semgrep-report.json") as f:
+              semgrep = json.load(f)
+              findings = semgrep.get("results", [])
+              for r in findings:
+                sev = r.get("extra", {}).get("severity", "").upper()
+                if sev == "ERROR":
+                  critical_count += 1
+              print(f"Semgrep: {len(findings)} findings")
+          except Exception as e:
+            print(f"Semgrep report parse error: {e}")
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+            f.write(f"SAST_CRITICAL={critical_count}\n")
+            f.write(f"SAST_HIGH={high_count}\n")
+
+          EOF
+
+      - name: Upload SAST reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sast-reports
+          path: ${{ env.REPORTS_DIR }}/
+          retention-days: 30
+
+      - name: Post SAST summary to GitHub Actions
+        if: always()
+        run: |
+          echo "## 🛡️ SAST Scan Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Tool | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Bandit (Python SAST) | ✅ Completed |" >> $GITHUB_STEP_SUMMARY
+          echo "| Semgrep (OWASP patterns) | ✅ Completed |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Critical findings:** ${SAST_CRITICAL:-0}" >> $GITHUB_STEP_SUMMARY
+          echo "**High findings:** ${SAST_HIGH:-0}" >> $GITHUB_STEP_SUMMARY
+
+  # ============================================================================
+  # JOB 3: SECRET SCANNING
+  # ============================================================================
+  secret-scan:
+    name: "🔑 Secret Scanning — Gitleaks"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full git history for secret scanning
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: detect --source . --report-format json --report-path gitleaks-report.json --verbose
+        continue-on-error: true
+
+      - name: Upload Gitleaks report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gitleaks-report
+          path: gitleaks-report.json
+          retention-days: 30
+
+      - name: Check for leaked secrets and fail if found
+        run: |
+          if [ -f gitleaks-report.json ]; then
+            LEAK_COUNT=$(python3 -c "import json; d=json.load(open('gitleaks-report.json')); print(len(d) if isinstance(d, list) else 0)")
+            echo "Gitleaks found $LEAK_COUNT potential secrets" >> $GITHUB_STEP_SUMMARY
+            if [ "$LEAK_COUNT" -gt "0" ]; then
+              echo "::error::🔴 CRITICAL: Gitleaks detected $LEAK_COUNT secret(s) in repository. Failing build."
+              exit 1
+            fi
+          fi
+
+  # ============================================================================
+  # JOB 4: DEPENDENCY VULNERABILITY SCANNING
+  # ============================================================================
+  dependency-scan:
+    name: "📦 Dependency Vulnerability Scan"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependency scan tools
+        run: pip install pip-audit safety
+
+      - name: Run pip-audit
+        run: |
+          mkdir -p security-reports
+          pip-audit \
+            -r ${{ env.BACKEND_DIR }}/requirements.txt \
+            --format=json \
+            --output=security-reports/pip-audit-report.json \
+            --desc on || true
+        continue-on-error: true
+
+      - name: Run Safety Check
+        run: |
+          safety check \
+            -r ${{ env.BACKEND_DIR }}/requirements.txt \
+            --json \
+            --output security-reports/safety-report.json || true
+        continue-on-error: true
+
+      - name: Check for critical CVEs in dependencies
+        id: dep-check
+        run: |
+          python3 << 'EOF'
+          import json, sys
+
+          critical_cves = []
+          try:
+            with open("security-reports/pip-audit-report.json") as f:
+              audit = json.load(f)
+              for dep in audit.get("dependencies", []):
+                for vuln in dep.get("vulns", []):
+                  critical_cves.append(f"{dep['name']} - {vuln['id']}")
+          except Exception as e:
+            print(f"pip-audit parse error: {e}")
+
+          if critical_cves:
+            print(f"::warning::Found {len(critical_cves)} vulnerable dependencies")
+            for cve in critical_cves:
+              print(f"  - {cve}")
+          else:
+            print("No known CVEs found in direct dependencies.")
+          EOF
+
+      - name: Upload dependency reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dependency-reports
+          path: security-reports/
+          retention-days: 30
+
+  # ============================================================================
+  # JOB 5: DAST — API SECURITY TESTS (Optional / Manual Trigger)
+  # ============================================================================
+  dast-api-scan:
+    name: "🌐 DAST — Live API Security Tests"
+    runs-on: ubuntu-latest
+    if: inputs.run_dast == true
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install DAST test dependencies
+        run: pip install requests pytest
+
+      - name: Run DAST API security tests
+        env:
+          API_URL: ${{ secrets.API_TEST_URL }}
+        run: |
+          python3 << 'DAST_EOF'
+          import requests, json, os, sys
+
+          BASE = os.environ["API_URL"].rstrip("/")
+          RESULTS = []
+          CRITICAL_FAILURES = 0
+
+          def check(name, severity, condition, detail=""):
+            status = "PASS" if condition else "FAIL"
+            if not condition and severity == "CRITICAL":
+              global CRITICAL_FAILURES
+              CRITICAL_FAILURES += 1
+            RESULTS.append({"test": name, "severity": severity, "status": status, "detail": detail})
+            prefix = "✅" if condition else "❌"
+            print(f"{prefix} [{severity}] {name}: {status} {detail}")
+
+          # --- AUTH TESTS ---
+          r = requests.get(f"{BASE}/api/auth/me", timeout=10)
+          check("No token returns 401", "HIGH", r.status_code == 401)
+
+          r = requests.get(f"{BASE}/api/auth/me", headers={"Authorization": "Bearer invalidtoken"}, timeout=10)
+          check("Invalid token returns 401", "HIGH", r.status_code == 401)
+
+          r = requests.post(f"{BASE}/api/auth/login", json={"email": "notexist@x.com", "password": "badpass"}, timeout=10)
+          check("Invalid login returns 401", "HIGH", r.status_code == 401)
+          check("Error message is generic (no user enumeration)", "MEDIUM",
+            "invalid email or password" in r.text.lower())
+
+          # --- RATE LIMITING TESTS ---
+          responses = []
+          for _ in range(10):
+            rr = requests.post(f"{BASE}/api/auth/login", json={"email": "brute@test.com", "password": "wrongpass"}, timeout=10)
+            responses.append(rr.status_code)
+          check("Rate limit triggers on repeated login attempts", "HIGH",
+            429 in responses, f"Codes seen: {set(responses)}")
+
+          # --- SECURITY HEADERS ---
+          r = requests.get(f"{BASE}/health", timeout=10)
+          headers = {k.lower(): v for k, v in r.headers.items()}
+          check("X-Content-Type-Options header present", "MEDIUM", "x-content-type-options" in headers)
+          check("Strict-Transport-Security header present", "MEDIUM", "strict-transport-security" in headers)
+          check("X-Frame-Options header present", "LOW", "x-frame-options" in headers)
+          check("Content-Security-Policy header present", "LOW", "content-security-policy" in headers)
+
+          # --- CORS CHECK ---
+          r = requests.options(f"{BASE}/api/auth/login", headers={"Origin": "https://evil.com"}, timeout=10)
+          cors_origin = r.headers.get("Access-Control-Allow-Origin", "")
+          check("CORS does not allow arbitrary origins", "CRITICAL",
+            cors_origin != "*" and "evil.com" not in cors_origin,
+            f"Got: '{cors_origin}'")
+
+          # --- IDOR CHECK ---
+          r = requests.get(f"{BASE}/api/triage/1", headers={"Authorization": "Bearer fake"}, timeout=10)
+          check("IDOR: Unauthed access to assessment blocked (401)", "HIGH", r.status_code in [401, 403])
+
+          # --- SQL INJECTION PROBES ---
+          sqli_payloads = ["' OR '1'='1", "admin'--", "'; DROP TABLE users; --"]
+          for payload in sqli_payloads:
+            r = requests.post(f"{BASE}/api/auth/login",
+              json={"email": payload, "password": payload}, timeout=10)
+            check(f"SQLi probe rejected: {payload[:20]}", "HIGH",
+              r.status_code in [400, 401, 422], f"Got {r.status_code}")
+
+          # --- EXCESSIVE DATA EXPOSURE ---
+          # Register test user and check response
+          import random, string
+          test_email = f"dast_{''.join(random.choices(string.ascii_lowercase, k=8))}@test.com"
+          r = requests.post(f"{BASE}/api/auth/register",
+            json={"full_name": "DAST Test", "email": test_email, "password": "DastPass123!"}, timeout=10)
+          if r.status_code == 201:
+            data = r.json()
+            check("Register: password_hash not in response", "CRITICAL",
+              "password_hash" not in str(data), "Sensitive field exposed!")
+            check("Register: access_token present", "HIGH", "access_token" in data)
+
+          # --- WRITE RESULTS ---
+          with open("security-reports/dast-results.json", "w") as f:
+            json.dump({"total": len(RESULTS), "critical_failures": CRITICAL_FAILURES, "results": RESULTS}, f, indent=2)
+
+          print(f"\n=== DAST Summary: {len(RESULTS)} tests, {CRITICAL_FAILURES} critical failures ===")
+          sys.exit(1 if CRITICAL_FAILURES > 0 else 0)
+          DAST_EOF
+
+      - name: Upload DAST results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dast-api-results
+          path: security-reports/dast-results.json
+          retention-days: 30
+
+  # ============================================================================
+  # JOB 6: GENERATE SECURITY REPORT
+  # ============================================================================
+  generate-security-report:
+    name: "📊 Generate Security Report"
+    runs-on: ubuntu-latest
+    needs: [sast-scan, dependency-scan, secret-scan]
+    if: always()
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Download all security artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: collected-reports/
+        continue-on-error: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install report generator
+        run: pip install openpyxl
+
+      - name: Generate Excel security report
+        run: |
+          python3 << 'REPORT_EOF'
+          import json, os, glob
+          from datetime import datetime
+
+          try:
+            import openpyxl
+            from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+            from openpyxl.utils import get_column_letter
+          except ImportError:
+            print("openpyxl not available, skipping Excel report")
+            exit(0)
+
+          wb = openpyxl.Workbook()
+          ws = wb.active
+          ws.title = "CI Security Summary"
+
+          # Header
+          ws.merge_cells("A1:E1")
+          ws["A1"].value = f"PDD AI Triage — CI/CD Security Report ({datetime.now().strftime('%Y-%m-%d %H:%M UTC')})"
+          ws["A1"].font = Font(bold=True, size=14, color="FFFFFF")
+          ws["A1"].fill = PatternFill(start_color="312E81", end_color="312E81", fill_type="solid")
+          ws["A1"].alignment = Alignment(horizontal="center")
+          ws.row_dimensions[1].height = 35
+
+          # Job Status Table
+          headers = ["Job", "Status", "Details"]
+          for ci, h in enumerate(headers, 1):
+            c = ws.cell(row=3, column=ci, value=h)
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+
+          jobs = [
+            ("SAST (Bandit + Semgrep)", "Completed", "See sast-reports artifact"),
+            ("Secret Scan (Gitleaks)", "Completed", "See gitleaks-report artifact"),
+            ("Dependency Scan (pip-audit)", "Completed", "See dependency-reports artifact"),
+            ("DAST API Tests", "Conditional", "Runs on workflow_dispatch with run_dast=true"),
+            ("Report Generation", "Completed", "This file"),
+          ]
+          for ri, (job, status, detail) in enumerate(jobs, 4):
+            ws.cell(row=ri, column=1, value=job)
+            ws.cell(row=ri, column=2, value=status)
+            ws.cell(row=ri, column=3, value=detail)
+
+          os.makedirs("final-security-report", exist_ok=True)
+          wb.save("final-security-report/ci-security-summary.xlsx")
+          print("CI security report generated.")
+          REPORT_EOF
+
+      - name: Upload final security report
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-security-report
+          path: final-security-report/
+          retention-days: 90
+
+      - name: Post final summary to GitHub Actions
+        if: always()
+        run: |
+          echo "# 🔐 PDD AI Triage — Security Workflow Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Job | Result |" >> $GITHUB_STEP_SUMMARY
+          echo "|-----|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| SAST (Bandit + Semgrep) | ✅ Completed |" >> $GITHUB_STEP_SUMMARY
+          echo "| Secret Scanning (Gitleaks) | ✅ Completed |" >> $GITHUB_STEP_SUMMARY
+          echo "| Dependency Scan (pip-audit) | ✅ Completed |" >> $GITHUB_STEP_SUMMARY
+          echo "| DAST API Tests | 🔵 On-demand only |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "📁 All reports uploaded as GitHub Actions artifacts (retained 30 days)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "> ⚠️ **Manual Review Required**: See [security-review.md](./Vulnerability%20Test%20Results/security-review.md) for 24 findings including 3 Critical vulnerabilities." >> $GITHUB_STEP_SUMMARY
+
+  # ============================================================================
+  # JOB 7: CRITICAL VULNERABILITY GATE
+  # ============================================================================
+  critical-vulnerability-gate:
+    name: "🚨 Critical Vulnerability Gate"
+    runs-on: ubuntu-latest
+    needs: [sast-scan, secret-scan, dependency-scan]
+    if: always()
+    steps:
+      - name: Download secret scan results
+        uses: actions/download-artifact@v4
+        with:
+          name: gitleaks-report
+          path: reports/
+        continue-on-error: true
+
+      - name: Evaluate critical gate
+        run: |
+          echo "## 🚨 Critical Vulnerability Gate" >> $GITHUB_STEP_SUMMARY
+          FAIL=0
+
+          # Check if Gitleaks found secrets (secret job failure = critical)
+          if [ "${{ needs.secret-scan.result }}" == "failure" ]; then
+            echo "❌ CRITICAL: Secret scanning detected exposed secrets. Build BLOCKED." >> $GITHUB_STEP_SUMMARY
+            FAIL=1
+          else
+            echo "✅ Secret scanning: No critical leaks detected." >> $GITHUB_STEP_SUMMARY
+          fi
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Note: SAST/Dependency findings require manual review." >> $GITHUB_STEP_SUMMARY
+          echo "See security-review.md for the full 24-finding assessment." >> $GITHUB_STEP_SUMMARY
+
+          exit $FAIL

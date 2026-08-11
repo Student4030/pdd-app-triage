@@ -1,0 +1,4 @@
+Capability Check,Status,Path / Detail
+Android SDK Platform Tools (adb),Available,C:\Users\admin\AppData\Local\Android\Sdk\platform-tools\adb.exe
+Android Virtual Device (Emulator) / Hardware,No Active Devices Attached,ADB device list empty
+Appium Automation Server,Environment Readiness Documented,Flutter test suite executed; Appium requires active device/emulator target.

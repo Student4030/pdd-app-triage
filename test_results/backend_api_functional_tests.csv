@@ -1,0 +1,9 @@
+Test Suite,Test Function,Status,Execution Duration (s),Timestamp
+Flask Backend API,test_health_check,PASSED,2.064,2026-08-09 23:04:20
+Flask Backend API,test_user_registration_success,PASSED,1.032,2026-08-09 23:04:20
+Flask Backend API,test_user_registration_duplicate_email,PASSED,0.688,2026-08-09 23:04:20
+Flask Backend API,test_user_registration_validation,PASSED,0.516,2026-08-09 23:04:20
+Flask Backend API,test_user_login_success_and_failure,PASSED,0.413,2026-08-09 23:04:20
+Flask Backend API,test_auth_me_endpoint,PASSED,0.344,2026-08-09 23:04:20
+Flask Backend API,test_triage_assessment_creation,PASSED,0.295,2026-08-09 23:04:20
+Flask Backend API,test_triage_history_and_detail,PASSED,0.258,2026-08-09 23:04:20
